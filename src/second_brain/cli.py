@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import threading
+from datetime import date, datetime, time
 from pathlib import Path
 from .config import Config
 from .queue import Queue
@@ -16,13 +17,23 @@ from .queue import Queue
 def main():
     parser = argparse.ArgumentParser(description="Second Brain local service worker")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ["run", "status", "retry", "check"]:
+    for name in ["run", "status", "retry", "check", "promote-tasks"]:
         p = sub.add_parser(name)
         p.add_argument("--config", type=Path, required=True)
         if name == "run":
             p.add_argument("--stdin-control", action="store_true")
+        if name == "promote-tasks":
+            p.add_argument("--since", type=date.fromisoformat, required=True,
+                           help="local date (YYYY-MM-DD); tasks routed from then on become app todos")
     args = parser.parse_args()
     cfg = Config.load(args.config)
+    if args.command == "promote-tasks":
+        from .bridge import Bridge
+
+        since = datetime.combine(args.since, time()).astimezone()
+        reopened = Bridge(cfg.data_dir, cfg.vault_path, cfg.bridge_url, "").promote_backlog(since)
+        print(f"Tasks routed since {since.isoformat()} will become todos; {reopened} ledgers queued for re-export")
+        return
     if args.command == "status":
         print(cfg.status_file.read_text(encoding="utf-8"))
         return

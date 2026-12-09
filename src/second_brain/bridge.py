@@ -163,6 +163,26 @@ class Bridge:
                 db.execute("INSERT INTO meta VALUES('promote_tasks_since',?)", row)
         return datetime.fromisoformat(row[0])
 
+    def promote_backlog(self, since: datetime) -> int:
+        """Also promote tasks routed since `since` (only moves the cutover earlier). Ledgers
+        routed since then are read again on the next tick; only their task records change, so
+        only those are re-sent. Returns how many ledgers were reopened."""
+        self.promote_since()
+        folder = self.vault / "System" / "Router" / "Ledger"
+        reopen = []
+        for path in folder.glob("*.json") if folder.is_dir() else []:
+            try:
+                if datetime.fromisoformat(json.loads(path.read_text(encoding="utf-8"))["processed_at"]) >= since:
+                    reopen.append((f"ledger:{path.stem}",))
+            except (KeyError, TypeError, ValueError):
+                continue
+        with self.connect() as db:
+            if datetime.fromisoformat(db.execute(
+                    "SELECT value FROM meta WHERE key='promote_tasks_since'").fetchone()[0]) > since:
+                db.execute("UPDATE meta SET value=? WHERE key='promote_tasks_since'", (since.isoformat(),))
+            db.executemany("DELETE FROM done_files WHERE name=?", reopen)
+        return len(reopen)
+
     def items(self, jobs: dict, done: set) -> list[tuple]:
         """Router extractions as proposals. IDs reproduce router.event_id, so they match the
         markers on items the router wrote to the vault (needed for the later todo migration).

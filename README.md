@@ -215,6 +215,9 @@ local mailbox. It cannot read the pairing key or stop the service.
   are not exported, and tasks routed after the bridge first ran with this version
   are marked for promotion: the server makes each one an open todo (after the todo
   cutover only), so new tasks reach the phone within a minute of routing.
+  Earlier tasks can be backfilled once, after deploying, from an elevated prompt:
+  `second-brain promote-tasks --config <service.json> --since YYYY-MM-DD` (the next
+  bridge tick re-sends only those tasks; todos already completed or dismissed stay so).
 - **Fact tidy-up** (`consolidate_calls_per_hour`, default 10; 0 turns it off). While
   routing is enabled and idle, the service asks Hermes, a few entities per hour, to
   merge restated facts and shorten wordy ones: in the vault's `## Router Inbox`

@@ -432,6 +432,17 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(tasks, {"Buy oat milk": None, old: None, new: True})
         self.assertEqual(self.bridge.promote_since(), since, "fixed once chosen")
 
+        # Backfill: the older ledger was already exported; reopening it re-sends only its task.
+        self.server.records.clear()
+        reopened = self.bridge.promote_backlog(since.replace(year=since.year - 2))
+        self.assertEqual(reopened, 2, "the fixture ledger has no processed_at and is left alone")
+        self.bridge.tick()
+        resent = [r["data"] for (k, _), r in self.server.records.items() if k == "item"]
+        self.assertEqual({i["text"]: i.get("promote") for i in resent if i["kind"] == "task"}, {old: True})
+        self.assertFalse([i for i in resent if i["kind"] != "task"], "unchanged items are not re-sent")
+        self.bridge.promote_backlog(since)
+        self.assertEqual(self.bridge.promote_since(), since.replace(year=since.year - 2), "never moves later")
+
     def test_items_carry_their_vault_note(self):
         self.bridge.tick()
         notes = {r["data"]["kind"]: r["data"]["note"] for (k, _), r in self.server.records.items() if k == "item"}

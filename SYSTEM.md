@@ -699,7 +699,9 @@ dropped items out and marks tasks from ledgers processed after its first run wit
 this version (`bridge.sqlite3` meta `promote_tasks_since`) with `promote: true`;
 the server makes those open todos after cutover (`app.import_task`, same id as
 Hermes's intake sync, existing rows never touched). Hermes's selection still runs
-for its briefing; earlier intake is not backfilled. `consolidate.py` tidies facts
+for its briefing; earlier intake is backfilled only on request with
+`second-brain promote-tasks --since <date>` (moves the cutover earlier and reopens
+those ledgers; 182 open tasks from Nov 12 to Dec 4, about 2 reworded pairs). `consolidate.py` tidies facts
 hourly within `consolidate_calls_per_hour` (README). `speaker_clip_days` (7)
 expires review clips of unidentified speakers ([speakers](docs/speakers.md)).
 Server migration `008_worker_memory_edits.sql` adds `memories.worker_revision`.
