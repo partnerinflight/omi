@@ -60,6 +60,9 @@ Plain Markdown `[ ]` is not interactive in Telegram.
    fictional dialogue, uncertain owners, incidental logistics, and duplicate meanings.
    Never invent tasks, owners, deadlines, or completion. Consult later contradictory
    notes and completion history; do not reintroduce a completed task under another ID.
+   Since 2026-12-08 the Second Brain server also turns every newly routed task into
+   an open app todo itself, under the same ID; selecting one again is harmless (it
+   already exists), and the full list from step 1 already includes them.
 3. Import selected IDs with `action="sync"`. This preserves explicit source due
    metadata, existing edited text, checkboxes and due dates. Do not manually rewrite
    the checklist or state.json. Manually deleted imported tasks stay deleted.

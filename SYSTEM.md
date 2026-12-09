@@ -345,8 +345,15 @@ Implementation: `hermes_score()` in [pipeline.py](src/second_brain/adaptive/pipe
   are appended under `## Router Inbox` in People/Projects/Topics/Decisions/
   Ideas/Daily (curated prose is never rewritten), with a ledger and audit JSON
   in `System/Router`. Up to 4 Hermes calls per window (`router_timeout_seconds`,
-  default 180). Failures back off (1 min ×4 per attempt, ≤6 h) and stop after 6
-  attempts; `second-brain retry` requeues them. A routed source is skipped by
+  default 180). Failures back off (1 min ×4 per attempt, ≤6 h) and stop after 12
+  attempts (~42 h; 6 before 2026-12-08); `second-brain retry` requeues them.
+  Reconciliation is bounded (since 2026-12-08): a candidate whose every content word
+  an existing item already has (no negation between them) is a duplicate without a
+  call (a Jaccard ≥ 0.8 rule was rejected: on the real vault it merged facts about
+  different people, e.g. "Nikki knows…" / "Jess knows…"), and Hermes sees at most 60 existing
+  items (all when there are fewer; otherwise the most similar, same-entity facts and
+  same-day items). The ledger lists dropped duplicates (`dropped`) and counts
+  defaulted verdicts (`counts.unreconciled`). A routed source is skipped by
   its ledger, so replays cost no calls. Transcription never waits for routing.
   `no_hermes` disables it. Notes published before enabling are not backfilled.
   `router_queue/` remains a local audit artifact.
@@ -670,3 +677,33 @@ Job 71736297cea1 retained its schedule/destination; only its prompt was correcte
 to use canonical ToDos and sync before selecting reminders. Gateway PID1160990
 remained running; no messages were sent. Private rollback backup:
 ~/.hermes/backups/todos-housekeeping-20261008T181605-0400.
+
+
+### Fact coalescing, todo promotion and speaker clip expiry (2026-12-08)
+
+Diagnosed on the live machine: (1) reconciliation had sent every existing item
+(~2,900) in one prompt; from November every verdict came back unusable and
+defaulted to "new" (Oct: 1,354 of 1,676 defaulted; Nov–Dec: all 1,269), so
+consecutive windows of one conversation wrote the same fact again, and the bridge
+exported every extracted item, router duplicates included, to the phone's Inbox.
+(2) From Dec 4 every routing call failed: Hermes's upstream (ChatGPT/Codex
+subscription) hit its usage limit and Hermes answered HTTP 200 with a plain-text
+notice ("resets in ~27h"), which parses as "no JSON"; 92 windows exhausted their
+6 attempts. (3) Router tasks became phone todos only when the Hermes 06:00 agent
+selected and promoted them; none had been promoted since Nov 12 (~250 routed).
+(4) 2,870 speaker observations were unassigned and `review/clips` held 20k files
+(3.3 GB).
+
+Changes: bounded reconciliation and the `dropped` list (above); the bridge leaves
+dropped items out and marks tasks from ledgers processed after its first run with
+this version (`bridge.sqlite3` meta `promote_tasks_since`) with `promote: true`;
+the server makes those open todos after cutover (`app.import_task`, same id as
+Hermes's intake sync, existing rows never touched). Hermes's selection still runs
+for its briefing; earlier intake is not backfilled. `consolidate.py` tidies facts
+hourly within `consolidate_calls_per_hour` (README). `speaker_clip_days` (7)
+expires review clips of unidentified speakers ([speakers](docs/speakers.md)).
+Server migration `008_worker_memory_edits.sql` adds `memories.worker_revision`.
+Verified with fixtures and the server suite (Postgres 14 in Docker); the quality
+of Hermes's merges, the 60-item reconciliation on the real vault, and the deployed
+service/server were not verified. The router's 92 failed windows need
+`second-brain retry` once the provider limit resets.

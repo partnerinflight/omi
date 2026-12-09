@@ -38,7 +38,9 @@ Worker records are untrusted model output stored as inert JSON. Device and produ
 tokens are separate tables, so neither can call the other's routes.
 
 | `POST /v1/operations` with `entity_type: "memory"` | `set_text` (one line ≤ 2000, no `%%`/`<!--`) and `set_state` (`proposed`/`confirmed`/`archived`) with revision checks; memories are created only from worker items |
-| `GET /v1/worker/memories` | producer token; confirmed memories for the vault projection |
+| `GET /v1/worker/memories?state=confirmed\|proposed` | producer token; confirmed memories for the vault projection, or proposed ones (with `worker_editable`) for consolidation |
+| `POST /v1/worker/memories/consolidate` | producer token; ≤100 `{id, revision, text}` or `{id, revision, state: "archived"}`; applied only to proposed memories no person has edited (revision 1 or the worker's own last revision), otherwise `skipped` |
+| worker `item` of kind `task` with `"promote": true` | after cutover, becomes an open todo `uuid5(LEGACY_NS, item id)` titled like the intake bullet; existing rows (done, dismissed, deleted) are never touched |
 | `POST /v1/migration/todos` | producer token; idempotent import of `ToDos/Tasks.md` (`integrations/hermes/scripts/migrate-todos.py`); 409 after cutover |
 | `GET /v1/worker/todos` | producer token; authority, last import hash and every todo, for the Tasks.md projection |
 

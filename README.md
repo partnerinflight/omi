@@ -211,7 +211,17 @@ local mailbox. It cannot read the pairing key or stop the service.
   secret), and restart the service. A server outage only delays export: each cycle
   compares local state with what the server acknowledged (`data\bridge.sqlite3`) and
   resends what is missing. The vault and tray stay authoritative; see
-  `docs/mobile/`.
+  `docs/mobile/`. Router facts and decisions that the router dropped as duplicates
+  are not exported, and tasks routed after the bridge first ran with this version
+  are marked for promotion: the server makes each one an open todo (after the todo
+  cutover only), so new tasks reach the phone within a minute of routing.
+- **Fact tidy-up** (`consolidate_calls_per_hour`, default 10; 0 turns it off). While
+  routing is enabled and idle, the service asks Hermes, a few entities per hour, to
+  merge restated facts and shorten wordy ones: in the vault's `## Router Inbox`
+  bullets of People/Projects/Topics notes (backed up under
+  `System/Router/Consolidation/`, merged bullets keep every hidden marker) and in the
+  phone's Inbox (duplicates archived, never deleted; memories a person edited,
+  saved or archived are never touched). See `src/second_brain/consolidate.py`.
 
 Administrator commands:
 

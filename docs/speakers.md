@@ -69,6 +69,12 @@ excluded from voice enrollment. Those clips remain playable and manually
 nameable. Clips shorter than two seconds, or whose text has no words (empty or
 only "..."), are left out of review altogether, and a speaker with no remaining
 clip is not listed; rows that already have a person assigned stay visible.
+Review clips are kept for `speaker_clip_days` (service config, default 7; 0 keeps them)
+after the speaker was ingested. A speaker still unidentified then (no confirmed or
+voice-matched person) loses its clips, which also drops it from the tray and the phone;
+the row and its voice vectors stay, so naming that voice later still matches it in
+future transcripts. Confirmed and voice-matched speakers keep their clips. The service
+checks hourly and logs how many clip files it deleted.
 Speakers are only offered for naming when a conversation they spoke in passed the
 memory gate and became a note; speakers heard only in dropped conversations are
 hidden unless you confirmed them, but their voices are still matched and named

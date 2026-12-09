@@ -153,18 +153,34 @@ class Bridge:
             out.append((f"job:{job_id}", "source", job_id, data))
         return out
 
+    def promote_since(self) -> datetime:
+        """Tasks routed from this moment on become app todos (the server creates them). Set when
+        the bridge first runs with promotion; earlier intake stays with the Hermes selection."""
+        with self.connect() as db:
+            row = db.execute("SELECT value FROM meta WHERE key='promote_tasks_since'").fetchone()
+            if not row:
+                row = (datetime.now().astimezone().isoformat(),)
+                db.execute("INSERT INTO meta VALUES('promote_tasks_since',?)", row)
+        return datetime.fromisoformat(row[0])
+
     def items(self, jobs: dict, done: set) -> list[tuple]:
         """Router extractions as proposals. IDs reproduce router.event_id, so they match the
         markers on items the router wrote to the vault (needed for the later todo migration).
-        ponytail: exports every extracted item, including ones the router's reconciliation
-        dropped as duplicates; read the ledger's verdicts if the phone needs that distinction."""
+        Items the router dropped as duplicates (ledger "dropped", since 2026-12) are left out;
+        older ledgers carry no verdict list and export every extracted item."""
         folder = self.vault / "System" / "Router" / "Ledger"
         out = []
+        since = self.promote_since()
         for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
             if f"ledger:{path.stem}" in done:
                 continue
             ledger = json.loads(path.read_text(encoding="utf-8"))
             shash, source_id, x = ledger["source_hash"], ledger["source_id"], ledger["extraction"]
+            dropped = set(ledger.get("dropped", ()))
+            try:
+                promote = datetime.fromisoformat(ledger["processed_at"]) >= since
+            except (KeyError, TypeError, ValueError):
+                promote = False
             job = jobs.get(source_id.rsplit("-", 1)[0])
             observed_at = (json.loads(job["metadata"]).get("first_utc") if job else None) or "unknown"
             day = safe_name(observed_at[:10])  # as router.route keys ideas and daily notes
@@ -179,14 +195,16 @@ class Bridge:
                 found.append(("task", t["owner"] or "", t["text"], t, "Projects/_Tasks.md"))
             found += [("idea", day, i["text"], i, f"Ideas/{day}.md") for i in x["ideas"]]
             found += [("daily", day, t, {}, f"Daily/{day}.md") for t in x["daily_summary"]]
-            records = [(f"ledger:{path.stem}", "item", event_id(shash, kind, key, text), {
+            records = [(f"ledger:{path.stem}", "item", eid, {
                 "kind": kind, "text": text, "source_id": source_id, "source_hash": shash,
                 "note": note,  # vault-relative, where router.route wrote it
                 "observed_at": fields.get("observed_at") or observed_at,
                 **{k: fields[k] for k in ("entity_type", "entity_name", "owner", "due", "confidence") if k in fields},
                 **({"span": fields["span"], "said_at": said_at(observed_at, fields["span"]["start"])}
                    if fields.get("span") else {}),  # where a task was said; its clip is uploaded separately
-            }) for kind, key, text, fields, note in found]
+                **({"promote": True} if kind == "task" and promote else {}),  # the server makes it a todo
+            }) for kind, key, text, fields, note in found
+                if (eid := event_id(shash, kind, key, text)) not in dropped]
             # A ledger with no items still needs marking done; an empty marker record does it.
             out += records or [(f"ledger:{path.stem}", None, None, None)]
         return out

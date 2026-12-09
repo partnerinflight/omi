@@ -335,7 +335,8 @@ def ledger_path(vault: Path, shash: str) -> Path:
     return vault / "System" / "Router" / "Ledger" / f"{shash}.json"
 
 
-def read_managed_items(path: Path) -> list[str]:
+def read_managed_entries(path: Path) -> list[tuple[str, str]]:
+    """(when, text) of each router bullet; when is "" for a bullet without the "when — " prefix."""
     if not path.exists():
         return []
     text = path.read_text(encoding="utf-8")
@@ -346,15 +347,78 @@ def read_managed_items(path: Path) -> list[str]:
         if line.startswith("## "):
             break
         if line.startswith("- "):
-            body = line[2:].strip()
+            when, body = "", line[2:].strip()
             if " — " in body:
-                body = body.split(" — ", 1)[1]
+                when, body = body.split(" — ", 1)
             body = MARKER.sub("", body).rstrip()
             # Compare meaning, not the reconciliation annotation.
             body = re.sub(r"^\[(?:REFINEMENT|CONFLICT)(?: of|S with)?:.*?\]\s*", "", body)
             if body:
-                items.append(body)
+                items.append((when.strip(), body))
     return items
+
+
+def read_managed_items(path: Path) -> list[str]:
+    return [body for _, body in read_managed_entries(path)]
+
+
+# --- Similarity (cheap, local) -------------------------------------------------------------------
+# The knowledge base outgrew one reconciliation prompt: by 2026-11 every call carried ~3,000
+# existing items and every verdict came back unusable, so every candidate defaulted to "new".
+# Hermes now sees only the existing items most likely to match, and near-identical wording is
+# settled here without a call at all.
+
+WORD = re.compile(r"[a-z0-9]+")
+STOPWORDS = frozenset("""a an and are as at be been but by for from had has have he her his i in is it its of on or
+    our she so that the their them they this to was we were will with""".split())
+# Words whose presence flips a statement; a candidate differing by one of them is never a local duplicate.
+NEGATIONS = frozenset("not no never nor t without none cannot neither".split())
+RECONCILE_LIMIT = 60  # existing items per reconciliation prompt
+TASK_META = re.compile(r"\s*\((?:owner|due): [^()]*\)\s*$")  # the "(owner: X; due: Y)" a routed task carries
+
+
+def tokens(text: str) -> frozenset[str]:
+    return frozenset(w for w in WORD.findall(text.casefold()) if w not in STOPWORDS)
+
+
+def similarity(a: str | frozenset, b: str | frozenset) -> float:
+    a, b = (tokens(x) if isinstance(x, str) else x for x in (a, b))
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+
+def near_duplicate(text: str, existing: list[str]) -> int | None:
+    """Index of an existing item that already says everything `text` says (every content word of
+    it, and no negation between them), or None. Deliberately strict: one swapped word, such as
+    another person's name, means a different fact, which only Hermes may call a duplicate."""
+    t = tokens(text)
+    if len(t) < 3:
+        return None
+    best = None
+    for i, x in enumerate(existing):
+        e = tokens(x)
+        if t <= e and not (e - t) & NEGATIONS:
+            score = len(t) / len(e)
+            if best is None or score > best[0]:
+                best = (score, i)
+    return best[1] if best else None
+
+
+def relevant(existing: list[dict], candidates: list[dict], day: str = "", limit: int = RECONCILE_LIMIT) -> list[int]:
+    """Indices of the existing items a reconciliation prompt should carry: lexically similar ones,
+    facts about the same entity, and items recorded the same day (consecutive windows of one
+    conversation repeat each other), best first, at most `limit`, returned in original order."""
+    if len(existing) <= limit:
+        return list(range(len(existing)))  # small enough to show whole: paraphrases share few words
+    wanted = [tokens(c["text"]) for c in candidates]
+    scopes = {c["scope"] for c in candidates if c.get("kind") == "fact"}
+    scored = []
+    for i, x in enumerate(existing):
+        score = max((similarity(tokens(x["text"]), w) for w in wanted), default=0.0)
+        score += 0.5 * (x.get("kind") == "fact" and x.get("scope") in scopes)
+        score += 0.3 * bool(day and (x.get("when") or "")[:10] == day)
+        if score > 0:
+            scored.append((-score, i))
+    return sorted(i for _, i in sorted(scored)[:limit])
 
 
 def existing_tasks(vault: Path) -> list[str]:
@@ -395,11 +459,40 @@ def existing_knowledge(vault: Path, decision_files: int = 90) -> list[dict]:
     for entity_type, folder in ENTITY_FOLDERS.items():
         for path in sorted((vault / folder).glob("*.md")):
             if path.name != "_Tasks.md":
-                items += [dict(kind="fact", scope=f"{entity_type}:{path.stem}", text=t)
-                          for t in read_managed_items(path)]
+                items += [dict(kind="fact", scope=f"{entity_type}:{path.stem}", text=t, when=w)
+                          for w, t in read_managed_entries(path)]
     for path in sorted((vault / "Decisions").glob("*.md"), reverse=True)[:decision_files]:
-        items += [dict(kind="decision", scope="global decisions", text=t) for t in read_managed_items(path)]
+        items += [dict(kind="decision", scope="global decisions", text=t, when=w) for w, t in read_managed_entries(path)]
     return items
+
+
+def reconcile(cfg: dict, existing: list[dict], surviving: list[dict], day: str) -> tuple[list[dict], int]:
+    """Verdicts for surviving candidates (matched_index into `existing`) and how many defaulted to
+    new because Hermes's answer was unusable. Near-identical wording needs no Hermes call."""
+    verdicts, ask = {}, []
+    texts = [x["text"] for x in existing]
+    for c in surviving:
+        match = near_duplicate(c["text"], texts)
+        if match is None:
+            ask.append(c)
+        else:
+            verdicts[c["index"]] = dict(index=c["index"], action="duplicate", matched_index=match,
+                                        reason="Near-identical wording.")
+    shown = relevant(existing, ask, day) if ask else []
+    if ask and not shown:
+        verdicts.update({c["index"]: dict(index=c["index"], action="new", matched_index=None,
+                                          reason="No related existing knowledge.") for c in ask})
+    elif ask:
+        prompt = [dict(c, index=i) for i, c in enumerate(ask)]
+        raw = chat(cfg, GLOBAL_PROMPT, json.dumps(
+            {"existing_items": [dict(index=i, kind=existing[j]["kind"], scope=existing[j]["scope"], text=existing[j]["text"])
+                                for i, j in enumerate(shown)], "candidates": prompt},
+            ensure_ascii=False, indent=2))
+        for c, v in zip(ask, normalize_global(raw, len(ask), len(shown))):
+            verdicts[c["index"]] = dict(v, index=c["index"],
+                                        matched_index=shown[v["matched_index"]] if v["matched_index"] is not None else None)
+    out = [verdicts[c["index"]] for c in surviving]
+    return out, sum(v["reason"].startswith("Missing or invalid match") for v in out)
 
 
 def append_item(path: Path, bullet: str, eid: str) -> bool:
@@ -486,59 +579,77 @@ def route(cfg: dict, vault: Path, source_id: str, text: str, observed_at: str, c
     survivors = [c["index"] for c in collapse if c["action"] == "keep"]
     surviving = [dict(candidates[orig], index=i) for i, orig in enumerate(survivors)]
 
+    def item_id(kind, item):
+        when = item.get("observed_at") or observed_at
+        if kind == "fact":
+            return event_id(shash, "fact", f"{item['entity_type']}:{item['entity_name']}", item["fact"])
+        return event_id(shash, "decision", when[:10], item["text"])
+
+    # Items a duplicate check dropped; the bridge leaves them out of the phone's inbox.
+    dropped = [item_id(*payloads[c["index"]]) for c in collapse if c["action"] == "duplicate"]
     existing = existing_knowledge(vault)
+    day = safe_name(observed_at[:10])
     if not surviving:
-        verdicts = []
+        verdicts, unreconciled = [], 0
     elif not existing:
-        verdicts = [dict(index=i, action="new", matched_index=None, reason="No existing durable knowledge.")
-                    for i in range(len(surviving))]
+        verdicts, unreconciled = [dict(index=i, action="new", matched_index=None, reason="No existing durable knowledge.")
+                                  for i in range(len(surviving))], 0
     else:
-        raw = chat(cfg, GLOBAL_PROMPT, json.dumps(
-            {"existing_items": [dict(index=i, **x) for i, x in enumerate(existing)], "candidates": surviving},
-            ensure_ascii=False, indent=2))
-        verdicts = normalize_global(raw, len(surviving), len(existing))
+        verdicts, unreconciled = reconcile(cfg, existing, surviving, day)
 
     counts = {kind: {"new": 0, "duplicate": 0, "refinement": 0, "conflict": 0, "written": 0,
                      "batch_duplicate": sum(1 for c in collapse if c["action"] == "duplicate"
                                             and candidates[c["index"]]["kind"] == kind[:-1])}
               for kind in ("facts", "decisions")}
+    counts["unreconciled"] = unreconciled  # Hermes's answer was unusable; written as new
     for verdict in verdicts:
         kind, item = payloads[survivors[verdict["index"]]]
         bucket = counts[kind + "s"]
         bucket[verdict["action"]] += 1
+        eid = item_id(kind, item)
         if verdict["action"] == "duplicate":
+            dropped.append(eid)
             continue
         matched = existing[verdict["matched_index"]] if verdict["matched_index"] is not None else None
         prefix = _annotation(verdict["action"], matched)
         when = item.get("observed_at") or observed_at
         if kind == "fact":
             path = vault / ENTITY_FOLDERS[item["entity_type"]] / f"{safe_name(item['entity_name'])}.md"
-            eid = event_id(shash, "fact", f"{item['entity_type']}:{item['entity_name']}", item["fact"])
             body = item["fact"]
         else:
             path = vault / "Decisions" / f"{safe_name(when[:10])}.md"
-            eid = event_id(shash, "decision", when[:10], item["text"])
             body = item["text"]
         bullet = f"{when} — {prefix}{body}"
         bucket["written"] += int(publish(path, bullet, eid, body))
 
-    day = safe_name(observed_at[:10])
     counts["tasks"] = 0
     tasks, open_tasks = extraction["tasks"], existing_tasks(vault)
     for t in tasks:  # validated in place, so the ledger (and the bridge's item record) carries it
         t["span"] = task_span(text, t["span"])
     clips = []
-    if tasks and (open_tasks or len(tasks) > 1):
-        raw = chat(cfg, TASK_PROMPT, json.dumps({"existing_tasks": [dict(index=i, text=t) for i, t in enumerate(open_tasks)],
-                                                 "candidates": [dict(index=i, text=t["text"]) for i, t in enumerate(tasks)]},
+    task_verdicts = []
+    bare = [TASK_META.sub("", t) for t in open_tasks]
+    for i, t in enumerate(tasks):  # a near-identical open task needs no Hermes call
+        match = near_duplicate(t["text"], bare)
+        task_verdicts.append(None if match is None else dict(
+            index=i, action="duplicate", existing_index=match, candidate_index=None, reason="Near-identical wording."))
+    ask = [i for i, v in enumerate(task_verdicts) if v is None]
+    shown = relevant([dict(text=t) for t in open_tasks], [dict(text=tasks[i]["text"]) for i in ask]) if ask else []
+    if shown or len(ask) > 1:
+        raw = chat(cfg, TASK_PROMPT, json.dumps({"existing_tasks": [dict(index=n, text=open_tasks[j]) for n, j in enumerate(shown)],
+                                                 "candidates": [dict(index=n, text=tasks[i]["text"]) for n, i in enumerate(ask)]},
                                                 ensure_ascii=False, indent=2))
-        task_verdicts = normalize_tasks(raw, len(tasks), len(open_tasks))
-    else:
-        task_verdicts = [dict(index=i, action="new", existing_index=None, candidate_index=None, reason="nothing to compare")
-                         for i in range(len(tasks))]
+        for n, v in enumerate(normalize_tasks(raw, len(ask), len(shown))):
+            task_verdicts[ask[n]] = dict(
+                v, index=ask[n], existing_index=shown[v["existing_index"]] if v["existing_index"] is not None else None,
+                candidate_index=ask[v["candidate_index"]] if v["candidate_index"] is not None else None)
+    for i in ask:
+        task_verdicts[i] = task_verdicts[i] or dict(index=i, action="new", existing_index=None, candidate_index=None,
+                                                    reason="nothing to compare")
     counts["task_duplicates"] = sum(v["action"] == "duplicate" for v in task_verdicts)
     for t, verdict in zip(tasks, task_verdicts):
         if verdict["action"] == "duplicate":
+            dropped.append(event_id(shash, "task", t["owner"] or "", t["text"]))
             continue
         meta = []
         if t["owner"]:
@@ -564,7 +675,7 @@ def route(cfg: dict, vault: Path, source_id: str, text: str, observed_at: str, c
     # The ledger is written last: a crash before it replays the source, and markers dedupe items.
     write_json(ledger_path(vault, shash), dict(
         source_hash=shash, source_id=source_id, processed_at=datetime.now().astimezone().isoformat(),
-        counts=counts, extraction=extraction, reconciliation=reconciliation))
+        counts=counts, extraction=extraction, reconciliation=reconciliation, dropped=sorted(set(dropped))))
     # For the caller to cut audio clips of the tasks it published (Runtime.cut_task_clips).
     return dict(counts, task_clips=clips)
 
@@ -617,7 +728,9 @@ class RouterQueue:
             db.execute("UPDATE routes SET state='done',error=NULL,result=?,updated=? WHERE id=?",
                        (json.dumps(result), time.time(), key))
 
-    def fail(self, route_row: dict, error: str, max_attempts: int = 6, base_seconds: float = 60):
+    def fail(self, route_row: dict, error: str, max_attempts: int = 12, base_seconds: float = 60):
+        """Back off 1, 4, 16, 64, 256 minutes, then every 6 hours: twelve attempts span about 42 hours,
+        so a provider's daily usage limit (seen 2026-12-08: ~27 h) delays routing instead of losing it."""
         attempts = route_row["attempts"] + 1
         state = "failed" if attempts >= max_attempts else "pending"
         delay = min(base_seconds * 4 ** (attempts - 1), 6 * 3600)

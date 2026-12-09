@@ -294,6 +294,24 @@ class Speakers:
                     (self.review / "clips" / name).unlink(missing_ok=True)
         return response
 
+    def expire_clips(self, max_age_seconds: float, now: float | None = None) -> int:
+        """Drop the review clips of speakers still unidentified (no confirmed or voice-matched
+        person) this long after they were ingested. The row and its voice vectors stay, so a
+        crash replay cannot recreate it and a voice confirmed later can still match it; it just
+        leaves the review lists (tray and phone), which only show speakers with clips."""
+        cutoff = (time.time() if now is None else now) - max_age_seconds
+        expired = []
+        with self.connect() as db:
+            for row in db.execute("SELECT id,clips FROM observations WHERE person IS NULL AND clips != '[]' AND created < ?",
+                                  (cutoff,)).fetchall():
+                db.execute("UPDATE observations SET clips='[]' WHERE id=?", (row["id"],))
+                expired += [c["file"] for c in json.loads(row["clips"])]
+        # Delete audio only after the change is committed (as discard does).
+        for name in expired:
+            if Path(name).name == name:
+                (self.review / "clips" / name).unlink(missing_ok=True)
+        return len(expired)
+
     def tick(self, clarification_handler=None):
         for path in sorted((self.review / "requests").glob("*.json"))[:50]:
             try:

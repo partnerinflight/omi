@@ -131,6 +131,54 @@ class RouteTests(unittest.TestCase):
         self.route(hermes, text="later source", source="job-w0001")
         self.assertIn("Call the clinic about Ethan's intake (owner: Eugene)", [t["text"] for t in hermes.task_payload["existing_tasks"]])
 
+    def test_large_knowledge_base_sends_only_related_items_and_maps_matches_back(self):
+        # 2026-11: one prompt carried every existing item (~3,000) and every verdict came back
+        # unusable, so each window's facts were written again. Only related items are sent now.
+        filler = "\n".join(f"- 2026-09-01T10:00:00-07:00 — Unrelated topic number {n} about gardening zone {n}. %% router:{n:016x} %%"
+                           for n in range(200))
+        existing = {"Topics/Garden.md": f"# Garden\n\n## Router Inbox\n{filler}\n",
+                    "Projects/TeamSync.md": "# TeamSync\n\n## Router Inbox\n"
+                    "- 2026-09-08T08:00:00-07:00 — TeamSync ships its beta to five design partners. %% router:aaaaaaaaaaaaaaaa %%\n"}
+        seen = {}
+
+        def hermes(cfg, system, user):
+            if system is r.EXTRACT_PROMPT:
+                return {"facts": [fact("TeamSync", "The TeamSync beta goes to five design partners first.")]}
+            payload = json.loads(user)
+            seen["existing"] = [x["text"] for x in payload["existing_items"]]
+            match = seen["existing"].index("TeamSync ships its beta to five design partners.")
+            return {"items": [dict(index=0, action="duplicate", matched_index=match, reason="same")]}
+
+        counts = self.route(hermes, existing)
+        self.assertLessEqual(len(seen["existing"]), r.RECONCILE_LIMIT)
+        self.assertIn("TeamSync ships its beta to five design partners.", seen["existing"])
+        self.assertEqual(counts["facts"]["duplicate"], 1)
+        self.assertNotIn("goes to five design partners first", (self.vault / "Projects/TeamSync.md").read_text(encoding="utf-8"))
+        ledger = json.loads(next((self.vault / "System/Router/Ledger").glob("*.json")).read_text(encoding="utf-8"))
+        eid = r.event_id(ledger["source_hash"], "fact", "project:TeamSync", "The TeamSync beta goes to five design partners first.")
+        self.assertEqual(ledger["dropped"], [eid])
+        self.assertEqual(ledger["reconciliation"]["global"]["results"][0]["matched_index"],
+                         [x["text"] for x in ledger["reconciliation"]["global"]["existing_items"]].index(
+                             "TeamSync ships its beta to five design partners."))
+
+    def test_near_identical_wording_is_a_duplicate_without_asking_hermes(self):
+        existing = {"People/Ethan.md": "# Ethan\n\n## Router Inbox\n"
+                    "- 2026-09-08T08:00:00-07:00 — Ethan starts high school in September. %% router:aaaaaaaaaaaaaaaa %%\n"}
+        hermes = FakeHermes({"facts": [fact("Ethan", "Ethan starts high school in September", "person")],
+                             "tasks": [dict(text="Book the dentist for Ethan", owner="Eugene", due=None, confidence=0.9)]})
+        counts = self.route(hermes, {**existing, "ToDos/Tasks.md":
+                                     "## Tasks\n- [ ] Book the dentist for Ethan (owner: Eugene) %% router:bbbbbbbbbbbbbbbb %%\n"})
+        self.assertEqual(hermes.calls, ["extract"])
+        self.assertEqual((counts["facts"]["duplicate"], counts["task_duplicates"], counts["tasks"]), (1, 1, 0))
+        self.assertEqual(len(json.loads(next((self.vault / "System/Router/Ledger").glob("*.json")).read_text(
+            encoding="utf-8"))["dropped"]), 2)
+
+    def test_unusable_reconciliation_answer_is_counted_and_written_as_new(self):
+        existing = {"Projects/TeamSync.md": managed("TeamSync", "TeamSync uses Postgres.")}
+        hermes = FakeHermes({"facts": [fact("TeamSync", "TeamSync deploys on Fridays.")]}, verdicts={"oops": []})
+        counts = self.route(hermes, existing)
+        self.assertEqual((counts["facts"]["new"], counts["unreconciled"]), (1, 1))
+
     def test_task_span_is_checked_against_the_source_lines(self):
         text = ("[10.00-14.50] Speaker 1 (c:S0): Can you send the budget?\n"
                 "[14.50-20.00] Eugene (mic): Sure, I'll send it to Alex tomorrow.\n"
@@ -238,7 +286,7 @@ class QueueTests(unittest.TestCase):
             q = r.RouterQueue(Path(tmp) / "router.sqlite3")
             self.assertEqual(q.enqueue("job", [dict(id="w0000", final_transcript="text")], WHEN), 1)
             self.assertEqual(q.enqueue("job", [dict(id="w0000", final_transcript="text")], WHEN), 0, "idempotent")
-            for attempt in range(6):
+            for attempt in range(12):
                 with q.connect() as db:
                     db.execute("UPDATE routes SET next_attempt=0")
                 item = q.claim()

@@ -412,6 +412,26 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.bridge.project(), 0)
         self.assertFalse((self.vault / "Mobile/People/Alex.md").exists())
 
+    def test_router_duplicates_stay_off_the_phone_and_new_tasks_are_promoted(self):
+        since = self.bridge.promote_since()
+        old, new = "Older ledger task", "Newly routed task"
+        for n, (task, processed) in enumerate(((old, since.replace(year=since.year - 1)), (new, since))):
+            shash = source_hash(f"{self.job}-w{n + 5}", task)
+            dup = event_id(shash, "fact", "person:Alex", "Alex likes oat milk")
+            write_json(self.vault / "System/Router/Ledger" / f"{shash}.json", {
+                "source_hash": shash, "source_id": f"{self.job}-w{n + 5}", "processed_at": processed.isoformat(),
+                "dropped": [dup], "extraction": {
+                    "facts": [{"entity_type": "person", "entity_name": "Alex", "fact": "Alex likes oat milk",
+                               "confidence": 0.9, "observed_at": None}],
+                    "decisions": [], "ideas": [], "daily_summary": [], "clarifications": [],
+                    "tasks": [{"text": task, "owner": "Eugene", "due": None, "confidence": 0.8}]}})
+        self.bridge.tick()
+        items = [r["data"] for (k, _), r in self.server.records.items() if k == "item"]
+        self.assertNotIn("Alex likes oat milk", [i["text"] for i in items])
+        tasks = {i["text"]: i.get("promote") for i in items if i["kind"] == "task"}
+        self.assertEqual(tasks, {"Buy oat milk": None, old: None, new: True})
+        self.assertEqual(self.bridge.promote_since(), since, "fixed once chosen")
+
     def test_items_carry_their_vault_note(self):
         self.bridge.tick()
         notes = {r["data"]["kind"]: r["data"]["note"] for (k, _), r in self.server.records.items() if k == "item"}

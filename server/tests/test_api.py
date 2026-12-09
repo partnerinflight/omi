@@ -58,7 +58,8 @@ class Api(unittest.TestCase):
 
         from sb_server.db import migrate
         assert migrate() == ["001_init.sql", "002_worker.sql", "003_commands.sql", "004_memories.sql",
-                         "005_todo_authority.sql", "006_clip_producer.sql", "007_task_clips.sql"]
+                         "005_todo_authority.sql", "006_clip_producer.sql", "007_task_clips.sql",
+                         "008_worker_memory_edits.sql"]
         assert migrate() == []  # idempotent
 
         port = free_port()
@@ -510,6 +511,79 @@ class Api(unittest.TestCase):
         self.assertNotIn("subscription", note)
         self.assertFalse((root / "vault" / "Mobile/Ideas.md").exists())
 
+
+    def worker_items(self, producer, *items):
+        records = [{"kind": "item", "id": i, "hash": uuid.uuid4().hex, "data": d} for i, d in items]
+        r = self.http("POST", "/v1/worker/events", producer, json={"records": records})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_promoted_task_becomes_one_todo_after_cutover(self):
+        producer = self.cli("add-producer", "promote-pc").strip()
+        phone = self.paired()["access_token"]
+        task = {"kind": "task", "text": "Send  Alex the budget", "owner": "Eugene", "due": "Friday", "promote": True}
+        self.worker_items(producer, ("feedfacecafe0001", task))
+        todo = str(uuid.uuid5(uuid.UUID("5b0c8d1e-3f7a-4d2b-9c61-0e4a7b2f9d13"), "feedfacecafe0001"))
+        todos = lambda: {t["id"]: t for t in self.http("GET", "/v1/bootstrap", phone).json()["todos"]}
+        self.assertNotIn(todo, todos(), "Tasks.md owns todos before cutover")
+
+        with psycopg.connect(os.environ["SB_DATABASE_URL"], autocommit=True) as conn:
+            conn.execute("UPDATE authority SET mode = 'server' WHERE domain = 'todos'")
+        self.addCleanup(self.cli, "authority", "rollback")
+        cursor = self.http("GET", "/v1/bootstrap", phone).json()["cursor"]
+        self.worker_items(producer, ("feedfacecafe0001", task),
+                          ("feedfacecafe0002", {"kind": "task", "text": "Not promoted", "owner": None}))
+        created = todos()[todo]
+        self.assertEqual((created["title"], created["state"], created["legacy_id"]),
+                         ("Send Alex the budget (owner: Eugene; due: Friday)", "open", "feedfacecafe0001"))
+        self.assertNotIn("Not promoted", [t["title"] for t in todos().values()])
+        changes = self.http("GET", "/v1/changes", phone, params={"cursor": cursor}).json()["changes"]
+        self.assertEqual([c["entity"]["id"] for c in changes if c["entity_type"] == "todo"], [todo])
+
+        # Hermes's intake sync of the same task, and a replay after completion, change nothing.
+        self.assertEqual(self.op(phone, todo, "create", {"title": "x", "legacy_id": "feedfacecafe0001"})["error"], "already_exists")
+        self.op(phone, todo, "set_state", {"state": "completed"}, base=1)
+        self.worker_items(producer, ("feedfacecafe0001", dict(task, text="Send Alex the budget!")))
+        self.assertEqual((todos()[todo]["state"], todos()[todo]["revision"]), ("completed", 2))
+
+    def test_worker_consolidation_never_overrides_a_person(self):
+        producer = self.cli("add-producer", "tidy-pc").strip()
+        phone = self.paired()["access_token"]
+        fact = lambda text: {"kind": "fact", "text": text, "entity_type": "person", "entity_name": "Alex", "confidence": 0.9}
+        self.worker_items(producer, ("tidy0001", fact("Alex prefers oat milk in his coffee every morning")),
+                          ("tidy0002", fact("Alex likes oat milk")), ("tidy0003", fact("Alex lives in Seattle")),
+                          ("tidy0004", fact("Alex works at IMDb")))
+        self.assertEqual(self.memory_op(phone, "tidy0003", "set_text", {"text": "Alex lives in Tacoma"}, 1)["outcome"], "applied")
+        self.assertEqual(self.memory_op(phone, "tidy0004", "set_state", {"state": "confirmed"}, 1)["outcome"], "applied")
+        listed = {m["id"]: m for m in self.http("GET", "/v1/worker/memories", producer, params={"state": "proposed"}).json()["memories"]}
+        self.assertEqual({k: v["worker_editable"] for k, v in listed.items() if k.startswith("tidy")},
+                         {"tidy0001": True, "tidy0002": True, "tidy0003": False})
+        cursor = self.http("GET", "/v1/bootstrap", phone).json()["cursor"]
+
+        def consolidate(*changes):
+            r = self.http("POST", "/v1/worker/memories/consolidate", producer, json={"changes": list(changes)})
+            self.assertEqual(r.status_code, 200, r.text)
+            return [x["outcome"] for x in r.json()["results"]]
+
+        self.assertEqual(consolidate({"id": "tidy0001", "revision": 1, "text": "Alex takes oat milk in his coffee"},
+                                     {"id": "tidy0002", "revision": 1, "state": "archived"},
+                                     {"id": "tidy0003", "revision": 2, "text": "Alex lives in Seattle"},  # a person's edit
+                                     {"id": "tidy0004", "revision": 2, "state": "archived"},  # confirmed
+                                     {"id": "tidy0001", "revision": 1, "text": "stale"},
+                                     {"id": "tidy0001", "revision": 2, "text": "both", "state": "archived"},
+                                     {"id": "tidy0001", "revision": 2, "text": "hidden %% comment"}),
+                         ["applied", "applied", "skipped", "skipped", "skipped", "rejected", "rejected"])
+        self.assertEqual(consolidate({"id": "tidy0001", "revision": 2, "text": "Alex takes oat milk"}), ["applied"],
+                         "the worker may revise its own change")
+        mine = {m["id"]: m for m in self.http("GET", "/v1/bootstrap", phone).json()["memories"]}
+        self.assertEqual((mine["tidy0001"]["text"], mine["tidy0001"]["original_text"]),
+                         ("Alex takes oat milk", "Alex prefers oat milk in his coffee every morning"))
+        self.assertEqual((mine["tidy0002"]["state"], mine["tidy0003"]["text"]), ("archived", "Alex lives in Tacoma"))
+        changes = self.http("GET", "/v1/changes", phone, params={"cursor": cursor}).json()["changes"]
+        self.assertEqual([c["entity"]["id"] for c in changes], ["tidy0001", "tidy0002", "tidy0001"])
+        # Once a person edits the worker's text, it is theirs.
+        self.assertEqual(self.memory_op(phone, "tidy0001", "set_text", {"text": "Alex: oat milk"}, 3)["outcome"], "applied")
+        self.assertEqual(consolidate({"id": "tidy0001", "revision": 4, "text": "x"}), ["skipped"])
+        self.assertEqual(self.http("POST", "/v1/worker/memories/consolidate", phone, json={"changes": []}).status_code, 401)
 
     # --- Milestone 5: todo migration, cutover, Hermes server mode, rollback ---
 

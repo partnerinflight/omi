@@ -21,6 +21,7 @@ from .lectures import SummaryQueue, summarize
 from .vault import publish, publish_lecture, publish_lecture_summary, publish_meeting
 from .speakers import Speakers
 from .clarifications import Clarifications
+from .consolidate import Consolidator
 from . import bridge
 
 log = logging.getLogger("second_brain")
@@ -28,6 +29,7 @@ _READ = object()  # routing()/summarizing(): read the pipeline config themselves
 STAGES = {"segmentation", "transcribing", "scoring", "refining", "routing", "publishing", "speakers"}
 MEETING_WAIT_SECONDS = 300  # recheck an Omi job whose meeting is still uploading
 TASK_CLIP_PAD_SECONDS = 1.5  # context either side of a task's span
+HOURLY = 3600  # clip expiry and fact consolidation
 AUDIO_SUFFIXES = {".opus", ".m4a", ".caf", ".wav", ".ogg", ".mp3", ".flac"}
 
 
@@ -68,6 +70,7 @@ class Runtime:
         self.summaries = SummaryQueue(cfg.data_dir / "lectures.sqlite3")
         self.clarifications = Clarifications(cfg.data_dir, cfg.review_dir, cfg.vault_path)
         self.bridge_status = {"enabled": bool(cfg.bridge_url), "last_success": None, "error": None}
+        self.consolidation_status = {"last_run": None, "error": None}
 
     def pipeline_or_none(self):
         """The pipeline config, or None (logged) when it is unreadable."""
@@ -494,6 +497,40 @@ class Runtime:
             except asyncio.TimeoutError:
                 pass
 
+    async def consolidate(self):
+        """Tidy extracted facts in the vault and the phone's Inbox (consolidate.py), a budgeted
+        slice each hour, only while Hermes routing is enabled and has nothing waiting."""
+        consolidator = None
+
+        def tick():
+            nonlocal consolidator
+            pipeline = self.routing()
+            if pipeline is None or self.router.snapshot()["pending"]:
+                return None
+            if consolidator is None:
+                server = (bridge.Bridge(self.cfg.data_dir, self.cfg.vault_path, self.cfg.bridge_url,
+                                        bridge.load_token(Path(self.cfg.bridge_token_file)), review_dir=self.cfg.review_dir)
+                          if self.cfg.bridge_url else None)
+                consolidator = Consolidator(self.cfg.data_dir, self.cfg.vault_path, self.clarifications, server)
+            return consolidator.run(pipeline, self.cfg.consolidate_calls_per_hour)
+
+        while not self.stop.is_set():
+            try:
+                result = await asyncio.to_thread(tick)
+                if result is not None:
+                    self.consolidation_status.update(last_run=time.time(), error=None, **result)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # Hermes or the server unavailable: the next hour tries again
+                error = bridge.safe_error(e)
+                if error != self.consolidation_status["error"]:
+                    log.exception("Fact consolidation failed; retrying hourly")
+                self.consolidation_status["error"] = error
+            try:
+                await asyncio.wait_for(self.stop.wait(), timeout=HOURLY)
+            except asyncio.TimeoutError:
+                pass
+
     def status(self, state="running"):
         pipeline = self.pipeline_or_none()  # once per refresh, so a broken config logs once
         result = self.queue.snapshot()
@@ -516,6 +553,7 @@ class Runtime:
             router=dict(self.router.snapshot(), enabled=self.routing(pipeline) is not None),
             lecture_summaries=dict(self.summaries.snapshot(), enabled=self.summarizing(pipeline) is not None),
             bridge=self.bridge_status,
+            consolidation=self.consolidation_status,
         )
         write_json(self.cfg.status_file, result)
 
@@ -528,8 +566,13 @@ class Runtime:
                 pass
 
     async def speaker_review(self):
+        expired_at = 0.0
         while not self.stop.is_set():
             try:
+                if self.cfg.speaker_clip_days and time.time() - expired_at >= HOURLY:
+                    expired_at = time.time()
+                    if n := await asyncio.to_thread(self.speakers.expire_clips, self.cfg.speaker_clip_days * 86400):
+                        log.info("Deleted %s review clips of speakers unidentified for %s days", n, self.cfg.speaker_clip_days)
                 await asyncio.to_thread(self.speakers.tick, self.clarifications.command)
                 await asyncio.to_thread(self.clarifications.catalog)
             except OSError:
@@ -561,6 +604,7 @@ class Runtime:
                 asyncio.create_task(self.route_published()),
                 asyncio.create_task(self.summarize_lectures()),
                 *([asyncio.create_task(self.export())] if self.cfg.bridge_url else []),
+                *([asyncio.create_task(self.consolidate())] if self.cfg.consolidate_calls_per_hour else []),
             ]
             waiter = asyncio.create_task(self.stop.wait())
             try:

@@ -40,6 +40,10 @@ class Config:
     ffmpeg_dir: str = ""
     speaker_match_threshold: float = 0.40  # calibrated on Omi audio; see scripts/speaker_calibration.py
     speaker_match_margin: float = 0.12
+    # Review clips of speakers still unidentified this many days after ingest are deleted (0 = keep).
+    speaker_clip_days: float = 7
+    # Hermes calls per hour for tidying extracted facts (consolidate.py); 0 = off. Routing goes first.
+    consolidate_calls_per_hour: int = 10
     # Delete a recording's audio once its note is published (see docs/speakers.md, README).
     delete_audio_after_processing: bool = True
     # Mac meeting captures (docs/superpowers/specs/2026-09-29-meeting-capture-design.md §3).
@@ -75,6 +79,8 @@ class Config:
             raise ValueError("ffmpeg_dir must be an absolute path")
         if not 0 <= cfg.port <= 65535 or cfg.poll_seconds <= 0 or cfg.retry_seconds <= 0:
             raise ValueError("Invalid port or polling/retry interval")
+        if cfg.speaker_clip_days < 0 or cfg.consolidate_calls_per_hour < 0:
+            raise ValueError("speaker_clip_days and consolidate_calls_per_hour must not be negative")
         if cfg.max_attempts < 1 or cfg.job_timeout_seconds <= 0:
             raise ValueError("Invalid retry count or job timeout")
         check_folder("vault_folder", cfg.vault_folder)

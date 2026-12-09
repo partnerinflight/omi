@@ -318,6 +318,27 @@ def import_memory(conn, meta, producer_id, r) -> None:
         log_change(conn, meta, "memory", memory_json(row))
 
 
+def import_task(conn, meta, r) -> None:
+    """A task the worker marks for promotion (routed after promotion began, not a duplicate)
+    becomes an open todo with the id Hermes's intake sync would give it, so neither path makes a
+    second copy. Existing rows, including completed, dismissed and deleted ones, are never
+    touched, so a replay cannot resurrect a task. Only after cutover: before it Tasks.md owns todos."""
+    d = r.data
+    if r.kind != "item" or not d or d.get("kind") != "task" or d.get("promote") is not True:
+        return
+    if todo_authority(conn)["mode"] != "server" or not RECORD_ID.match(r.id):
+        return
+    text = " ".join(str(d.get("text", "")).split())
+    meta_parts = [f"{k}: {' '.join(str(d[k]).split())}" for k in ("owner", "due") if isinstance(d.get(k), str) and d[k].strip()]
+    title = (text + (f" ({'; '.join(meta_parts)})" if meta_parts else ""))[:1000]
+    if not text:
+        return
+    row = conn.execute("""INSERT INTO todos (id, title, state, revision, legacy_id) VALUES (%s, %s, 'open', 1, %s)
+                          ON CONFLICT DO NOTHING RETURNING *""", (legacy_todo_id(r.id), title, r.id)).fetchone()
+    if row:
+        log_change(conn, meta, "todo", todo_json(row))
+
+
 def command_json(row) -> dict:
     return {"id": str(row["id"]), "payload": row["payload"], "state": row["state"], "error": row["error"],
             "revision": row["revision"], "updated_at": row["updated_at"].isoformat(), "deleted_at": None}
@@ -481,6 +502,7 @@ def worker_events(body: WorkerEvents, producer_id: Producer, conn: Db):
                                             or not r.data.get("clips")):
                 conn.execute("DELETE FROM clips WHERE producer_id = %s AND observation_id = %s", (producer_id, r.id))
             import_memory(conn, meta, producer_id, r)
+            import_task(conn, meta, r)
         conn.execute("DELETE FROM clips WHERE created_at < now() - interval '30 days'")
         # A task clip lives while its todo is open; one whose todo never appeared goes after 30 days.
         conn.execute("""DELETE FROM task_clips c WHERE NOT EXISTS (
@@ -675,11 +697,54 @@ def worker_command_result(command_id: uuid.UUID, body: CommandResult, _: Produce
 
 
 @app.get("/v1/worker/memories")
-def worker_memories(_: Producer, conn: Db):
-    """Confirmed memories for the worker's vault projection.
+def worker_memories(_: Producer, conn: Db, state: Literal["confirmed", "proposed"] = "confirmed"):
+    """Confirmed memories for the worker's vault projection; proposed ones for its consolidation,
+    each with whether the worker may still change it (no person has edited it since).
     ponytail: the full set every cycle; add a since-cursor once there are thousands."""
-    rows = conn.execute("SELECT * FROM memories WHERE state = 'confirmed' AND deleted_at IS NULL ORDER BY id").fetchall()
-    return {"memories": [memory_json(r) for r in rows]}
+    rows = conn.execute("SELECT * FROM memories WHERE state = %s AND deleted_at IS NULL ORDER BY id", (state,)).fetchall()
+    return {"memories": [dict(memory_json(r), worker_editable=worker_may_edit(r)) for r in rows]}
+
+
+def worker_may_edit(row) -> bool:
+    return row["state"] == "proposed" and row["deleted_at"] is None and row["revision"] in (1, row["worker_revision"])
+
+
+class MemoryEdit(BaseModel):
+    id: str = Field(pattern=r"^[A-Za-z0-9:_-]{1,128}$")
+    revision: int = Field(ge=1)
+    text: str | None = None
+    state: Literal["archived"] | None = None
+
+
+class MemoryEdits(BaseModel):
+    changes: list[MemoryEdit] = Field(max_length=MAX_BATCH)
+
+
+@app.post("/v1/worker/memories/consolidate")
+def worker_consolidate(body: MemoryEdits, _: Producer, conn: Db):
+    """The worker's periodic consolidation: tighten the text of a proposed memory or archive one
+    that duplicates another. Refused per change ("skipped") when the memory was confirmed,
+    archived or edited by a person, or changed since the worker read it. Each change is logged
+    like a phone edit, so phones see it on their next sync."""
+    results = []
+    for c in body.changes:
+        with conn.transaction():
+            meta = conn.execute("SELECT epoch, seq FROM meta FOR UPDATE").fetchone()
+            row = conn.execute("SELECT * FROM memories WHERE id = %s FOR UPDATE", (c.id,)).fetchone()
+            text = clean_text(c.text) if c.text is not None else None
+            if (c.text is None) == (c.state is None) or (c.text is not None and text is None):
+                results.append({"id": c.id, "outcome": "rejected"})
+                continue
+            if not row or not worker_may_edit(row) or row["revision"] != c.revision:
+                results.append({"id": c.id, "outcome": "skipped"})
+                continue
+            column, value = ("text", text) if text is not None else ("state", c.state)
+            row = conn.execute(f"""UPDATE memories SET {column} = %s, revision = revision + 1,
+                                   worker_revision = revision + 1, updated_at = now() WHERE id = %s RETURNING *""",
+                               (value, c.id)).fetchone()
+            log_change(conn, meta, "memory", memory_json(row))
+            results.append({"id": c.id, "outcome": "applied", "revision": row["revision"]})
+    return {"results": results}
 
 
 

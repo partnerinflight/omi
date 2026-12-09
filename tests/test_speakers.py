@@ -186,6 +186,33 @@ class SpeakerStoreTests(unittest.TestCase):
         self.assertNotIn("a", {r["job"] for r in self.catalog()["speakers"]}, "replay does not bring it back")
         self.assertFalse(self.command("discard", observation="missing")["ok"])
 
+    def test_clips_of_speakers_unidentified_for_a_week_expire(self):
+        named, _ = self.ingest("named")
+        self.assertTrue(self.command("assign", observation=named["id"], name="Eugene")["ok"])
+        matched, _ = self.ingest("matched")  # Eugene's voice: matched automatically
+        stranger, manifest = self.ingest("stranger", vectors=[[0, 1], [0, 1]])
+        fresh, _ = self.ingest("fresh", vectors=[[0, 1], [0, 1]])
+        week = 7 * 86400
+        with self.store.connect() as db:
+            db.execute("UPDATE observations SET created = created - ? WHERE job != 'fresh'", (week + 60,))
+        files = lambda row: [self.root / "review/clips" / c["file"] for c in row["clips"]]
+
+        self.assertEqual(self.store.expire_clips(week), 2)
+        self.assertFalse(any(f.exists() for f in files(stranger)))
+        self.assertTrue(all(f.exists() for row in (named, matched, fresh) for f in files(row)))
+        self.store.catalog()
+        self.assertEqual({r["job"]: r["state"] for r in self.catalog()["speakers"]},
+                         {"named": "confirmed", "matched": "matched", "fresh": "unidentified"})
+        self.assertEqual(self.store.summary()["unidentified"], 1)
+        self.assertEqual(self.store.expire_clips(week), 0, "nothing left to expire")
+
+        self.store.ingest(dict(id="stranger", metadata="{}"), manifest)  # crash-recovery replay
+        self.assertEqual(self.store.expire_clips(week), 0, "replay does not bring the clips back")
+        # The voice stays: naming that person later still matches the expired row.
+        self.assertTrue(self.command("assign", observation=fresh["id"], name="Alex")["ok"])
+        with self.store.connect() as db:
+            self.assertIsNotNone(db.execute("SELECT person FROM observations WHERE id=?", (stranger["id"],)).fetchone()[0])
+
     def test_audiobook_name_allows_only_the_recognized_prefix(self):
         for name in ("[AudioBook] - Narrator", "[audiobook] Narrator", "Alice"):
             self.assertEqual(self.store.name(name), name)
