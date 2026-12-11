@@ -723,3 +723,7 @@ todo when its task arrives unpromoted, only if `import_task` made it after the s
 server authority, no operation ever applied to it (Hermes and the phone create through
 operations) and it is still open at revision 1. `promote-tasks --since 2026-11-12`
 after deploying re-sends the affected tasks and so removes the wrong todos.
+Deployed 2026-12-11 (server image `613c587`, service `owner_name` "Eugene"): the
+backfill withdrew 135 todos; 91 stay open, every one owned by Eugene alone or jointly.
+The new prompt rule applies to windows routed from now on; earlier "already doing"
+items that name Eugene stay until dismissed on the phone.
