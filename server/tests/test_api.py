@@ -527,7 +527,7 @@ class Api(unittest.TestCase):
         self.assertNotIn(todo, todos(), "Tasks.md owns todos before cutover")
 
         with psycopg.connect(os.environ["SB_DATABASE_URL"], autocommit=True) as conn:
-            conn.execute("UPDATE authority SET mode = 'server' WHERE domain = 'todos'")
+            conn.execute("UPDATE authority SET mode = 'server', switched_at = now() WHERE domain = 'todos'")
         self.addCleanup(self.cli, "authority", "rollback")
         cursor = self.http("GET", "/v1/bootstrap", phone).json()["cursor"]
         self.worker_items(producer, ("feedfacecafe0001", task),
@@ -544,6 +544,36 @@ class Api(unittest.TestCase):
         self.op(phone, todo, "set_state", {"state": "completed"}, base=1)
         self.worker_items(producer, ("feedfacecafe0001", dict(task, text="Send Alex the budget!")))
         self.assertEqual((todos()[todo]["state"], todos()[todo]["revision"]), ("completed", 2))
+
+    def test_a_task_no_longer_promoted_withdraws_only_its_untouched_todo(self):
+        producer = self.cli("add-producer", "withdraw-pc").strip()
+        phone = self.paired()["access_token"]
+        with psycopg.connect(os.environ["SB_DATABASE_URL"], autocommit=True) as conn:
+            conn.execute("UPDATE authority SET mode = 'server', switched_at = now() WHERE domain = 'todos'")
+        self.addCleanup(self.cli, "authority", "rollback")
+        todo = lambda item: str(uuid.uuid5(uuid.UUID("5b0c8d1e-3f7a-4d2b-9c61-0e4a7b2f9d13"), item))
+        todos = lambda: {t["id"]: t for t in self.http("GET", "/v1/bootstrap", phone).json()["todos"]}
+        task = lambda text, **k: {"kind": "task", "text": text, "owner": "Fathima Razia", "due": None, **k}
+        untouched, snoozed, done = "withdraw0001", "withdraw0002", "withdraw0003"
+        self.worker_items(producer, *((i, task(f"Task {i}", promote=True)) for i in (untouched, snoozed, done)))
+        self.op(phone, todo(snoozed), "set_state", {"state": "open", "snoozed_until": "2099-01-01"}, base=1)
+        self.op(phone, todo(done), "set_state", {"state": "completed"}, base=1)
+        # Hermes's intake sync creates through an operation: never withdrawn, even untouched.
+        hermes = "withdraw0004"
+        self.assertEqual(self.op(phone, todo(hermes), "create", {"title": f"Task {hermes} (owner: Fathima Razia)",
+                                                                "legacy_id": hermes})["outcome"], "applied")
+        cursor = self.http("GET", "/v1/bootstrap", phone).json()["cursor"]
+
+        self.worker_items(producer, *((i, task(f"Task {i}")) for i in (untouched, snoozed, done, hermes)))
+        left = todos()
+        self.assertNotIn(todo(untouched), left)
+        self.assertEqual({left[todo(i)]["state"] for i in (snoozed, done, hermes)}, {"open", "completed"})
+        changes = self.http("GET", "/v1/changes", phone, params={"cursor": cursor}).json()["changes"]
+        self.assertEqual([(c["entity"]["id"], bool(c["entity"]["deleted_at"])) for c in changes if c["entity_type"] == "todo"],
+                         [(todo(untouched), True)])
+        # A replay neither withdraws again nor brings it back.
+        self.worker_items(producer, (untouched, task(f"Task {untouched}")))
+        self.assertNotIn(todo(untouched), todos())
 
     def test_worker_consolidation_never_overrides_a_person(self):
         producer = self.cli("add-producer", "tidy-pc").strip()

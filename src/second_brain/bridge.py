@@ -17,6 +17,7 @@ import hashlib
 from importlib import metadata
 import json
 from pathlib import Path
+import re
 import sqlite3
 import time
 import urllib.error
@@ -61,10 +62,20 @@ def published_windows(manifest: dict, kind: str) -> list[dict]:
     return [w for w in manifest["windows"] if w.get("memory_keep") is True and w.get("route_to_knowledge_router") is True]
 
 
+def owns(owner_name: str, task_owner) -> bool:
+    """Whether the service owner is among a routed task's owners: "Eugene", "Eugene and Dillon",
+    "Dillon Liu and Eugene", but not "Fathima Razia", "Speaker 3", "Eugene's team" or no owner.
+    Only these become phone todos; everyone else's commitments stay in the vault's intake."""
+    name = " ".join(owner_name.split())
+    return bool(name) and isinstance(task_owner, str) and re.search(
+        rf"(?<![\w'’]){re.escape(name)}(?![\w'’])", task_owner, re.IGNORECASE) is not None
+
+
 class Bridge:
     def __init__(self, data_dir: Path, vault: Path, url: str, token: str, opener=urllib.request.urlopen,
-                 review_dir: Path | None = None):
+                 review_dir: Path | None = None, owner_name: str = ""):
         self.data_dir, self.vault = data_dir, vault
+        self.owner_name = owner_name  # Config.owner_name: whose routed tasks become todos
         self.review = review_dir or data_dir.parent / "review"  # Config.review_dir
         self.url, self.token, self.opener = url.rstrip("/"), token, opener
         self.path = data_dir / "bridge.sqlite3"
@@ -222,7 +233,8 @@ class Bridge:
                 **{k: fields[k] for k in ("entity_type", "entity_name", "owner", "due", "confidence") if k in fields},
                 **({"span": fields["span"], "said_at": said_at(observed_at, fields["span"]["start"])}
                    if fields.get("span") else {}),  # where a task was said; its clip is uploaded separately
-                **({"promote": True} if kind == "task" and promote else {}),  # the server makes it a todo
+                # The server makes it a todo; without the flag it withdraws one it made untouched earlier.
+                **({"promote": True} if kind == "task" and promote and owns(self.owner_name, fields.get("owner")) else {}),
             }) for kind, key, text, fields, note in found
                 if (eid := event_id(shash, kind, key, text)) not in dropped]
             # A ledger with no items still needs marking done; an empty marker record does it.

@@ -31,7 +31,7 @@ def main():
         from .bridge import Bridge
 
         since = datetime.combine(args.since, time()).astimezone()
-        reopened = Bridge(cfg.data_dir, cfg.vault_path, cfg.bridge_url, "").promote_backlog(since)
+        reopened = Bridge(cfg.data_dir, cfg.vault_path, cfg.bridge_url, "", owner_name=cfg.owner_name).promote_backlog(since)
         print(f"Tasks routed since {since.isoformat()} will become todos; {reopened} ledgers queued for re-export")
         return
     if args.command == "status":

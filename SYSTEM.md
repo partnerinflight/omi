@@ -709,3 +709,17 @@ Verified with fixtures and the server suite (Postgres 14 in Docker); the quality
 of Hermes's merges, the 60-item reconciliation on the real vault, and the deployed
 service/server were not verified. The router's 92 failed windows need
 `second-brain retry` once the provider limit resets.
+
+### Todos only for the owner's own commitments (2026-12-10)
+
+Promotion (above) dropped the reminder skill's "owned by Eugene" selection, so every
+routed task became a phone todo: a colleague's work, "Speaker 3"'s, and things Eugene
+said he was already doing. Of the 217 tasks routed Nov 12 to Dec 10, 80 named Eugene
+as owner; 23 had none. Now the bridge marks a task for promotion only when the service's
+`owner_name` is a whole word in its owner, not possessive (`bridge.owns`); the router
+prompt omits work already under way or done, ongoing responsibilities, habits and status
+reports, and names the person who committed as owner. The server withdraws (deletes) a
+todo when its task arrives unpromoted, only if `import_task` made it after the switch to
+server authority, no operation ever applied to it (Hermes and the phone create through
+operations) and it is still open at revision 1. `promote-tasks --since 2026-11-12`
+after deploying re-sends the affected tasks and so removes the wrong todos.

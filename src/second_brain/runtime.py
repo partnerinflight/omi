@@ -472,7 +472,7 @@ class Runtime:
             if exporter is None:
                 exporter = bridge.Bridge(self.cfg.data_dir, self.cfg.vault_path, self.cfg.bridge_url,
                                          bridge.load_token(Path(self.cfg.bridge_token_file)),
-                                         review_dir=self.cfg.review_dir)
+                                         review_dir=self.cfg.review_dir, owner_name=self.cfg.owner_name)
             # Phone commands first, so the export that follows already shows their effect.
             exporter.apply_commands(self.speakers, self.clarifications)
             conflicts = exporter.project() + (exporter.project_todos() == "conflict")

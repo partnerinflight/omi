@@ -213,8 +213,13 @@ local mailbox. It cannot read the pairing key or stop the service.
   resends what is missing. The vault and tray stay authoritative; see
   `docs/mobile/`. Router facts and decisions that the router dropped as duplicates
   are not exported, and tasks routed after the bridge first ran with this version
-  are marked for promotion: the server makes each one an open todo (after the todo
-  cutover only), so new tasks reach the phone within a minute of routing.
+  are marked for promotion when `owner_name` is among their owners ("Eugene",
+  "Dillon Liu and Eugene"; not a colleague's, "Eugene's team" or unowned): the server
+  makes each one an open todo (after the todo cutover only), so new tasks reach the
+  phone within a minute of routing. Set `owner_name` to the name your speaker profile
+  carries; with the default `Me` no routed task matches. A task that stops being
+  promoted withdraws its todo while nobody has touched it; the other tasks stay in
+  `Projects/_Tasks.md` for Hermes's selection.
   Earlier tasks can be backfilled once, after deploying, from an elevated prompt:
   `second-brain promote-tasks --config <service.json> --since YYYY-MM-DD` (the next
   bridge tick re-sends only those tasks; todos already completed or dismissed stay so).

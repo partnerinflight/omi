@@ -324,7 +324,7 @@ def import_task(conn, meta, r) -> None:
     second copy. Existing rows, including completed, dismissed and deleted ones, are never
     touched, so a replay cannot resurrect a task. Only after cutover: before it Tasks.md owns todos."""
     d = r.data
-    if r.kind != "item" or not d or d.get("kind") != "task" or d.get("promote") is not True:
+    if r.kind != "item" or not d or d.get("kind") != "task":
         return
     if todo_authority(conn)["mode"] != "server" or not RECORD_ID.match(r.id):
         return
@@ -332,6 +332,23 @@ def import_task(conn, meta, r) -> None:
     meta_parts = [f"{k}: {' '.join(str(d[k]).split())}" for k in ("owner", "due") if isinstance(d.get(k), str) and d[k].strip()]
     title = (text + (f" ({'; '.join(meta_parts)})" if meta_parts else ""))[:1000]
     if not text:
+        return
+    if d.get("promote") is not True:
+        # No longer promoted (since 2026-12-10 only the owner's tasks are): withdraw the todo this
+        # function made, only while it is exactly as made. Any edit, completion, dismissal or snooze
+        # raises its revision; Hermes and the phone create through operations, which leave a
+        # receipt; the Tasks.md migration ran before the switch to server authority.
+        row = conn.execute("""UPDATE todos t SET deleted_at = now(), revision = t.revision + 1, updated_at = now()
+                              FROM authority a
+                              WHERE a.domain = 'todos' AND t.created_at > a.switched_at
+                                AND t.id = %s AND t.legacy_id = %s AND t.title = %s AND t.state = 'open'
+                                AND t.revision = 1 AND t.deleted_at IS NULL
+                                AND NOT EXISTS (SELECT 1 FROM receipts WHERE result->>'outcome' = 'applied'
+                                                AND result->'entity'->>'id' = t.id::text)
+                              RETURNING t.*""",
+                           (legacy_todo_id(r.id), r.id, title)).fetchone()
+        if row:
+            log_change(conn, meta, "todo", todo_json(row))
         return
     row = conn.execute("""INSERT INTO todos (id, title, state, revision, legacy_id) VALUES (%s, %s, 'open', 1, %s)
                           ON CONFLICT DO NOTHING RETURNING *""", (legacy_todo_id(r.id), title, r.id)).fetchone()

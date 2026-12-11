@@ -109,7 +109,7 @@ class BridgeTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.job = self.completed_job()
         self.bridge = Bridge(self.data, self.vault, f"http://127.0.0.1:{self.server.server_port}", TOKEN,
-                             review_dir=self.root / "review")
+                             review_dir=self.root / "review", owner_name="Eugene")
         self.clarifications = Clarifications(self.data, self.root / "review", self.vault)
 
     def completed_job(self):
@@ -424,12 +424,18 @@ class BridgeTests(unittest.TestCase):
                     "facts": [{"entity_type": "person", "entity_name": "Alex", "fact": "Alex likes oat milk",
                                "confidence": 0.9, "observed_at": None}],
                     "decisions": [], "ideas": [], "daily_summary": [], "clarifications": [],
-                    "tasks": [{"text": task, "owner": "Eugene", "due": None, "confidence": 0.8}]}})
+                    "tasks": [{"text": task, "owner": "Eugene", "due": None, "confidence": 0.8}] + ([
+                        # Only the owner's commitments become todos (Config.owner_name).
+                        {"text": "Shared task", "owner": "Dillon Liu and Eugene", "due": None, "confidence": 0.8},
+                        {"text": "Colleague's task", "owner": "Fathima Razia", "due": None, "confidence": 0.8},
+                        {"text": "Team task", "owner": "Eugene's team", "due": None, "confidence": 0.8},
+                        {"text": "Unowned task", "owner": None, "due": None, "confidence": 0.8}] if n else [])}})
         self.bridge.tick()
         items = [r["data"] for (k, _), r in self.server.records.items() if k == "item"]
         self.assertNotIn("Alex likes oat milk", [i["text"] for i in items])
         tasks = {i["text"]: i.get("promote") for i in items if i["kind"] == "task"}
-        self.assertEqual(tasks, {"Buy oat milk": None, old: None, new: True})
+        self.assertEqual(tasks, {"Buy oat milk": None, old: None, new: True, "Shared task": True,
+                                 "Colleague's task": None, "Team task": None, "Unowned task": None})
         self.assertEqual(self.bridge.promote_since(), since, "fixed once chosen")
 
         # Backfill: the older ledger was already exported; reopening it re-sends only its task.

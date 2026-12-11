@@ -71,6 +71,12 @@ Rules:
   By contrast, an adopted recurring lesson schedule or a concrete release test plan
   with deliverables can matter. Judge the consequences, not isolated keywords.
 - Tasks require an adopted, specific, meaningful commitment, not "I need to" chatter.
+  A task is a discrete future action with a clear point of completion. Omit work the
+  speaker says they are already doing or have done ("I'm already pushing for her
+  promotion", "I've scheduled meetings with the PMs"), ongoing responsibilities,
+  habits and recurring practices, and status reports. Owner is the person who committed
+  to the action, named as in the source; never assign someone else's commitment to the
+  person they discussed it with.
   daily_summary is for consequential events/outcomes only, not summaries of what was
   discussed, reminders of ordinary chores, or duplicate copies of another category.
   Do not rescue rejected content by moving it into facts, ideas, or daily_summary.
