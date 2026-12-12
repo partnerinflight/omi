@@ -180,24 +180,31 @@ class RouteTests(unittest.TestCase):
         self.assertEqual((counts["facts"]["new"], counts["unreconciled"]), (1, 1))
 
     def test_task_span_is_checked_against_the_source_lines(self):
-        text = ("[10.00-14.50] Speaker 1 (c:S0): Can you send the budget?\n"
-                "[14.50-20.00] Eugene (mic): Sure, I'll send it to Alex tomorrow.\n"
-                "[20.00-95.00] Speaker 1 (c:S0): Great, and then a long tangent.")
+        text = ("[0.00-4.00] Speaker 1 (c:S0): Morning.\n"
+                "[30.00-36.00] Speaker 1 (c:S0): The sync lost access, so the budget never went out.\n"
+                "[40.00-44.00] Speaker 1 (c:S0): Can you send it?\n"
+                "[44.00-50.00] Eugene (mic): Sure, I'll send it to Alex tomorrow.\n"
+                "[50.00-125.00] Speaker 1 (c:S0): Great, and then a long tangent.")
         hermes = FakeHermes({"tasks": [
-            dict(text="Send Alex the budget", owner="Eugene", due="tomorrow", confidence=0.9, span=[14.5, 20.0]),
-            dict(text="Plan the tangent", owner=None, due=None, confidence=0.9, span=[20, 95]),
+            dict(text="Send Alex the budget", owner="Eugene", due="tomorrow", confidence=0.9, span=[44.0, 50.0]),
+            dict(text="Restore the sync's access", owner=None, due=None, confidence=0.9, span=[30, 50]),
+            dict(text="Plan the tangent", owner=None, due=None, confidence=0.9, span=[50, 125]),
             dict(text="Invented time", owner=None, due=None, confidence=0.9, span=[300, 310]),
             dict(text="Backwards", owner=None, due=None, confidence=0.9, span=[14, 10]),
             dict(text="No span", owner=None, due=None, confidence=0.9, span=None),
             dict(text="Not numbers", owner=None, due=None, confidence=0.9, span=["14", True])]})
         result = self.route(hermes, text=text)
         eid = lambda t, owner="": r.event_id(r.source_hash("job-w0000", text), "task", owner, t)  # noqa: E731
-        self.assertEqual(result["task_clips"], [dict(id=eid("Send Alex the budget", "Eugene"), start=14.5, end=20.0),
-                                                dict(id=eid("Plan the tangent"), start=20.0, end=50.0)])  # capped at 30 s
+        self.assertEqual(result["task_clips"], [
+            # Widened to 20 s before the commitment, from a line's start, not the silence before it.
+            dict(id=eid("Send Alex the budget", "Eugene"), start=30.0, end=50.0),
+            dict(id=eid("Restore the sync's access"), start=30.0, end=50.0),
+            dict(id=eid("Plan the tangent"), start=80.0, end=125.0)])  # capped at 45 s, keeping the end
         ledger = json.loads(next((self.vault / "System/Router/Ledger").glob("*.json")).read_text(encoding="utf-8"))
         self.assertEqual([t["span"] for t in ledger["extraction"]["tasks"]], [
-            {"start": 14.5, "end": 20.0, "speaker": "Eugene"},  # not Speaker 1, whose line only ends there
-            {"start": 20.0, "end": 50.0, "speaker": "Speaker 1"}, None, None, None, None])
+            {"start": 30.0, "end": 50.0, "speaker": "Eugene"},  # not Speaker 1, whose line only ends there
+            {"start": 30.0, "end": 50.0, "speaker": "Eugene"},  # whoever committed, not who raised it
+            {"start": 80.0, "end": 125.0, "speaker": "Speaker 1"}, None, None, None, None])
         self.assertIsNone(r.task_span("untimed source text", [0, 5]))
 
     def test_malformed_task_verdicts_keep_every_task(self):

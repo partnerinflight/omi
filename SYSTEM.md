@@ -288,7 +288,7 @@ are authoritative; explain deliberate policy changes.
   (original, sidecar, receipt, working WAVs) is deleted after publication, once the job's
   router windows are done or failed for good, when `delete_audio_after_processing` is on
   (default). Routing waits so it can cut each new task's clip (`data_dir/task-clips`, at
-  most 30 s plus 1.5 s either side, only with a bridge configured); text artifacts are kept, and a
+  least 20 s and at most 45 s, plus 1.5 s either side, only with a bridge configured); text artifacts are kept, and a
   startup sweep completes interrupted deletions. Lecture recordings are Omi recordings and are
   deleted the same way. Meeting captures are exempt until
   meeting processing/dedupe defines their retention. Legacy `router_*` threshold settings remain
@@ -727,3 +727,14 @@ Deployed 2026-12-11 (server image `613c587`, service `owner_name` "Eugene"): the
 backfill withdrew 135 todos; 91 stay open, every one owned by Eugene alone or jointly.
 The new prompt rule applies to windows routed from now on; earlier "already doing"
 items that name Eugene stay until dismissed on the phone.
+
+### Todo clips with their context (2026-12-12)
+
+A todo's clip was only the commitment line: "Eugene will investigate and fix the access
+failure" played 2 s of "Okay, I'm gonna see if I can get that fixed". 22 of 101 promoted
+tasks since 2026-11-12 had spans under 5 s (median 8 s). The extraction prompt now asks
+for the span from the line that sets the task up through the commitment, and
+`router.task_span` widens every span to start at the first line still running 20 s before
+its end (never in silence before a line), caps it at 45 s keeping the end, and names the
+committing line's speaker. Existing clips stay as they were: their recordings were
+deleted after processing, so only tasks routed from now on get the longer clips.

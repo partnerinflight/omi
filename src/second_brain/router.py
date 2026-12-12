@@ -80,9 +80,12 @@ Rules:
   daily_summary is for consequential events/outcomes only, not summaries of what was
   discussed, reminders of ordinary chores, or duplicate copies of another category.
   Do not rescue rejected content by moving it into facts, ideas, or daily_summary.
-- A task's span is where the commitment is said: the start seconds of the first and the end
-  seconds of the last transcript line stating it, copied from their [start-end] brackets.
-  Use null when the source has no bracketed times.
+- A task's span is the stretch a listener needs to understand the task without the rest of
+  the conversation: from the first line that sets it up (the problem, request or proposal
+  that says what must be done) through the line where the owner commits to it, under 45
+  seconds. "Okay, I'll see if I can fix that" alone is not enough; start where "that" is
+  explained. Copy the start seconds of the first line and the end seconds of the last from
+  their [start-end] brackets. Use null when the source has no bracketed times.
 - Decisions must be explicit real-world choices with lasting consequences for the owner,
   their projects, relationships, or meaningful commitments. A choice is not useful merely
   because someone accepted, chose, agreed, or decided something.
@@ -532,13 +535,17 @@ def _annotation(action: str, matched: dict | None) -> str:
 # --- One source -------------------------------------------------------------------------------
 
 LINE = re.compile(r"^\[(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)\] (.+?) \([^()]*\): ", re.M)  # speakers.render
-MAX_TASK_CLIP_SECONDS = 30.0
+MAX_TASK_CLIP_SECONDS = 45.0  # 48 s with padding stays under the server's 2 MB clip limit
+MIN_TASK_CONTEXT_SECONDS = 20.0
 
 
 def task_span(text: str, span) -> dict | None:
     """Where a task was said, from the model's span checked against the source's own
-    [start-end] lines (speakers.render): None unless it overlaps a real line. Over-long
-    spans keep their start. The speaker is the first line the span touches."""
+    [start-end] lines (speakers.render): None unless it overlaps a real line. A clip must make
+    sense on its own, not just "okay, I'll do that": it starts at least MIN_TASK_CONTEXT_SECONDS
+    before the span's end, at the start of a line rather than in silence. An over-long span
+    keeps its end, where the commitment is. The speaker is the last line the span touches:
+    whoever committed."""
     if not (isinstance(span, list) and len(span) == 2 and all(
             isinstance(v, (int, float)) and not isinstance(v, bool) for v in span)):
         return None
@@ -547,7 +554,9 @@ def task_span(text: str, span) -> dict | None:
     touched = [(a, b, who) for a, b, who in lines if a < end and b > start]  # lines only touching it don't count
     if end <= start or not touched:
         return None
-    return {"start": start, "end": min(end, start + MAX_TASK_CLIP_SECONDS), "speaker": touched[0][2]}
+    context = min((a for a, b, _ in lines if b > end - MIN_TASK_CONTEXT_SECONDS and a < end), default=start)
+    start = max(min(start, context), end - MAX_TASK_CLIP_SECONDS)
+    return {"start": start, "end": end, "speaker": touched[-1][2]}
 
 def route(cfg: dict, vault: Path, source_id: str, text: str, observed_at: str, clarifications=None) -> dict:
     """Route one source. Idempotent: a source with a ledger record is skipped."""
