@@ -179,6 +179,29 @@ class RouteTests(unittest.TestCase):
         counts = self.route(hermes, existing)
         self.assertEqual((counts["facts"]["new"], counts["unreconciled"]), (1, 1))
 
+    def test_facts_about_the_owner_themself_are_not_kept(self):
+        hermes = FakeHermes({"facts": [fact("Eugene", "Eugene prefers customer-centric work.", "person"),
+                                       fact("eugene polonsky", "Eugene Polonsky has spent his career in support.", "person"),
+                                       fact("Eugene's wife", "Eugene's wife teaches piano.", "person"),
+                                       fact("Alex", "Alex moved to Seattle.", "person")]})
+        seen = []
+        with patch.object(r, "chat", lambda cfg, system, user: seen.append(user) or hermes(cfg, system, user)):
+            counts = r.route({}, self.vault, "job-w0000", "synthetic source", WHEN, owner="Eugene")
+        self.assertIn("OWNER: Eugene\n", seen[0])
+        self.assertEqual((counts["owner_facts"], counts["facts"]["written"]), (2, 2))
+        self.assertEqual(sorted(x.name for x in (self.vault / "People").glob("*.md")), ["Alex.md", "Eugene's wife.md"])
+        ledger = json.loads(next((self.vault / "System/Router/Ledger").glob("*.json")).read_text(encoding="utf-8"))
+        shash = r.source_hash("job-w0000", "synthetic source")
+        self.assertEqual(set(ledger["dropped"]), {
+            r.event_id(shash, "fact", "person:Eugene", "Eugene prefers customer-centric work."),
+            r.event_id(shash, "fact", "person:eugene polonsky", "Eugene Polonsky has spent his career in support.")})
+        self.assertEqual([r.is_owner("Eugene", n) for n in ("Eugene", " EUGENE ", "Eugene Polonsky", "Eugene's wife",
+                                                              "Eugene and Diana", "Eugenet", "Alex", None)],
+                         [True, True, True, False, False, False, False, False])
+        self.assertFalse(r.is_owner("", "Eugene"))
+        with patch.object(r, "chat", hermes):  # no owner configured: every fact stays, as before
+            self.assertEqual(r.route({}, self.vault, "job-w0001", "another source", WHEN)["owner_facts"], 0)
+
     def test_task_span_is_checked_against_the_source_lines(self):
         text = ("[0.00-4.00] Speaker 1 (c:S0): Morning.\n"
                 "[30.00-36.00] Speaker 1 (c:S0): The sync lost access, so the budget never went out.\n"

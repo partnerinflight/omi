@@ -178,6 +178,20 @@ class MemoryTests(unittest.TestCase):
         with patch.object(r, "chat", hermes):
             self.assertEqual(consolidator.run({}, 10, 1_000_000.0 + 2 * c.REVISIT_SECONDS)["calls"], 0)
 
+    def test_inbox_facts_about_the_owner_are_archived_without_asking_hermes(self):
+        server = FakeServer([memory("e1", "Eugene prefers customer-centric work", name="Eugene"),
+                             memory("e2", "Eugene spent his career in support", name="Eugene"),
+                             memory("e3", "Saved by a person", name="Eugene", editable=False),
+                             memory("w1", "Eugene's wife teaches piano", name="Eugene's wife"),
+                             memory("a1", "Alex lives in Seattle")])
+        hermes = FakeHermes({"groups": []})
+        consolidator = c.Consolidator(self.root / "data", self.root / "vault", server=server, owner="Eugene")
+        with patch.object(r, "chat", hermes):
+            self.assertEqual(consolidator.run({}, 10, 1_000_000.0), {"groups": 0, "calls": 0, "waiting": 0})
+        self.assertEqual(server.posted, [{"id": "e1", "revision": 1, "state": "archived"},
+                                         {"id": "e2", "revision": 1, "state": "archived"}])
+        self.assertEqual(hermes.calls, [])
+
     def test_budget_takes_the_largest_groups_first(self):
         names = {"Big": 60, "Mid": 5, "Small": 2}
         server = FakeServer([memory(f"{n}{i}", f"{n} fact {i}", name=n) for n, k in names.items() for i in range(k)])

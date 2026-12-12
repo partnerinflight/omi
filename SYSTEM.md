@@ -738,3 +738,15 @@ for the span from the line that sets the task up through the commitment, and
 its end (never in silence before a line), caps it at 45 s keeping the end, and names the
 committing line's speaker. Existing clips stay as they were: their recordings were
 deleted after processing, so only tasks routed from now on get the longer clips.
+
+### No facts about the owner themself (2026-12-12)
+
+The phone's Inbox filled with facts about the owner ("Eugene has spent most of his career
+in customer-centric areas…"): 190 router bullets sat in `People/Eugene.md`. The owner
+needs no reminding about themself. The router now gives Hermes `OWNER` (service
+`owner_name`), the extraction prompt omits facts about them, and `router.route` drops any
+person fact whose entity is the owner (`router.is_owner`: the name, or it plus one surname;
+not "Eugene's wife" or "Eugene and Diana"). The ledger keeps them under `dropped` and
+`counts.owner_facts`, so the bridge never exports them. Each hourly consolidation pass
+archives proposed Inbox facts about the owner that no person has touched, without a
+Hermes call. Facts about the owner's family, colleagues, projects and topics stay.

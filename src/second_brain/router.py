@@ -80,6 +80,9 @@ Rules:
   daily_summary is for consequential events/outcomes only, not summaries of what was
   discussed, reminders of ordinary chores, or duplicate copies of another category.
   Do not rescue rejected content by moving it into facts, ideas, or daily_summary.
+- OWNER, when given, is the person who recorded the source. Omit facts about the owner
+  themself (their career, preferences, history, feelings or opinions): they need no
+  reminding. Facts the owner states about other people, projects and topics stay.
 - A task's span is the stretch a listener needs to understand the task without the rest of
   the conversation: from the first line that sets it up (the problem, request or proposal
   that says what must be done) through the line where the owner commits to it, under 45
@@ -558,15 +561,26 @@ def task_span(text: str, span) -> dict | None:
     start = max(min(start, context), end - MAX_TASK_CLIP_SECONDS)
     return {"start": start, "end": end, "speaker": touched[-1][2]}
 
-def route(cfg: dict, vault: Path, source_id: str, text: str, observed_at: str, clarifications=None) -> dict:
-    """Route one source. Idempotent: a source with a ledger record is skipped."""
+def is_owner(owner: str, entity_name) -> bool:
+    """Whether a person entity is the owner (service owner_name): the name itself, or it plus
+    one surname. Not "Eugene's wife" or "Eugene and Diana", who are other people."""
+    o, n = owner.casefold().split(), str(entity_name or "").casefold().split()
+    return bool(o) and n[:len(o)] == o and (len(n) == len(o) or (
+        len(n) == len(o) + 1 and n[-1].isalpha() and n[-1] != "and"))
+
+
+def route(cfg: dict, vault: Path, source_id: str, text: str, observed_at: str, clarifications=None,
+          owner: str = "") -> dict:
+    """Route one source. Idempotent: a source with a ledger record is skipped. owner (service
+    owner_name) is who recorded it; facts about them are not kept."""
     shash = source_hash(source_id, text)
     if ledger_path(vault, shash).exists():
         return {"skipped": "already routed"}
     for folder in LAYOUT:
         (vault / folder).mkdir(parents=True, exist_ok=True)
 
-    user = f"SOURCE_ID: {source_id}\nDEFAULT_OBSERVED_AT: {observed_at or 'unknown'}\n\nSOURCE:\n{text}\n"
+    user = (f"SOURCE_ID: {source_id}\n" + (f"OWNER: {owner}\n" if owner.strip() else "")
+            + f"DEFAULT_OBSERVED_AT: {observed_at or 'unknown'}\n\nSOURCE:\n{text}\n")
     extraction = parse_extraction(chat(cfg, EXTRACT_PROMPT, user))
     def publish(path, bullet, eid, content):
         questions = list(dict.fromkeys(x['question'] for x in extraction['clarifications'] if x['text'] == content))
@@ -577,7 +591,10 @@ def route(cfg: dict, vault: Path, source_id: str, text: str, observed_at: str, c
             clean = re.sub(r'\s+', ' ', bullet.replace('&#x20;', ' ').replace('\\\n', ' ')).strip()
             clarifications.add(eid, path, clean, questions, text)
         return append_item(path, bullet, eid)
-    payloads = [("fact", f) for f in extraction["facts"]] + [("decision", d) for d in extraction["decisions"]]
+    # The owner needs no reminding about themselves; the ledger keeps these, the bridge skips them.
+    own = [f for f in extraction["facts"] if f["entity_type"] == "person" and is_owner(owner, f["entity_name"])]
+    payloads = ([("fact", f) for f in extraction["facts"] if not any(f is x for x in own)]
+                + [("decision", d) for d in extraction["decisions"]])
     candidates = [
         dict(index=i, kind=kind,
              scope=f"{item['entity_type']}:{item['entity_name']}" if kind == "fact" else "global decisions",
@@ -602,6 +619,7 @@ def route(cfg: dict, vault: Path, source_id: str, text: str, observed_at: str, c
 
     # Items a duplicate check dropped; the bridge leaves them out of the phone's inbox.
     dropped = [item_id(*payloads[c["index"]]) for c in collapse if c["action"] == "duplicate"]
+    dropped += [item_id("fact", f) for f in own]
     existing = existing_knowledge(vault)
     day = safe_name(observed_at[:10])
     if not surviving:
@@ -617,6 +635,7 @@ def route(cfg: dict, vault: Path, source_id: str, text: str, observed_at: str, c
                                             and candidates[c["index"]]["kind"] == kind[:-1])}
               for kind in ("facts", "decisions")}
     counts["unreconciled"] = unreconciled  # Hermes's answer was unusable; written as new
+    counts["owner_facts"] = len(own)
     for verdict in verdicts:
         kind, item = payloads[survivors[verdict["index"]]]
         bucket = counts[kind + "s"]

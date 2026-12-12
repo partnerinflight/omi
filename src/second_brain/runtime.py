@@ -376,7 +376,8 @@ class Runtime:
                 item = self.router.claim() if pipeline else None
                 if item:
                     result = await asyncio.to_thread(
-                        route, pipeline, self.cfg.vault_path, item["id"], item["text"], item["observed_at"], self.clarifications)
+                        route, pipeline, self.cfg.vault_path, item["id"], item["text"], item["observed_at"], self.clarifications,
+                        self.cfg.owner_name)
                     self.router.done(item["id"], result)
                     await asyncio.to_thread(self.after_route, item["job"], result.get("task_clips", []))
                     continue
@@ -511,7 +512,8 @@ class Runtime:
                 server = (bridge.Bridge(self.cfg.data_dir, self.cfg.vault_path, self.cfg.bridge_url,
                                         bridge.load_token(Path(self.cfg.bridge_token_file)), review_dir=self.cfg.review_dir)
                           if self.cfg.bridge_url else None)
-                consolidator = Consolidator(self.cfg.data_dir, self.cfg.vault_path, self.clarifications, server)
+                consolidator = Consolidator(self.cfg.data_dir, self.cfg.vault_path, self.clarifications, server,
+                                            owner=self.cfg.owner_name)
             return consolidator.run(pipeline, self.cfg.consolidate_calls_per_hour)
 
         while not self.stop.is_set():

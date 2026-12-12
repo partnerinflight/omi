@@ -133,9 +133,10 @@ def rewrite(lines: list[str], entries: list[dict], groups: list[dict]) -> str:
 
 
 class Consolidator:
-    def __init__(self, data_dir: Path, vault: Path, clarifications=None, server=None):
-        """server: a bridge.Bridge (its send) for the phone's Inbox, or None to tidy only the vault."""
-        self.vault, self.clarifications, self.server = vault, clarifications, server
+    def __init__(self, data_dir: Path, vault: Path, clarifications=None, server=None, owner: str = ""):
+        """server: a bridge.Bridge (its send) for the phone's Inbox, or None to tidy only the vault.
+        owner: the service owner_name, whose facts about themself are archived from the Inbox."""
+        self.vault, self.clarifications, self.server, self.owner = vault, clarifications, server, owner
         self.path = data_dir / "consolidation.sqlite3"
         data_dir.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
@@ -187,6 +188,7 @@ class Consolidator:
         if self.server is None:
             return []
         memories = self.server.send("GET", "/v1/worker/memories?state=proposed")["memories"]
+        memories = self.archive_owner_facts(memories)
         groups: dict[tuple, list] = {}
         for m in memories:
             if m["kind"] == "fact" and m.get("worker_editable") and m.get("entity_name"):
@@ -198,6 +200,18 @@ class Consolidator:
             if len(members) >= 2 and self.due(key, h, now):
                 work.append((len(members), key, members))
         return work
+
+    def archive_owner_facts(self, memories: list[dict]) -> list[dict]:
+        """Archive Inbox facts about the owner themself (router.route stopped extracting them on
+        2026-12-12). No Hermes call. Returns the memories left; one a person touched stays."""
+        own = [m for m in memories if m["kind"] == "fact" and m.get("worker_editable")
+               and m.get("entity_type") == "person" and router.is_owner(self.owner, m.get("entity_name"))]
+        archived = set()
+        for start in range(0, len(own), 100):
+            changes = [{"id": m["id"], "revision": m["revision"], "state": "archived"} for m in own[start:start + 100]]
+            results = self.server.send("POST", "/v1/worker/memories/consolidate", {"changes": changes})["results"]
+            archived |= {r["id"] for r in results if r["outcome"] == "applied"}
+        return [m for m in memories if m["id"] not in archived]
 
     # --- One group ---------------------------------------------------------------------------------
 
